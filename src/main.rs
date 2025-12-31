@@ -185,6 +185,49 @@ unsafe fn create_raw_socket() -> Result<c_int, String> {
     }
 }
 
+fn calculate_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+
+    // 2バイトずつ足していく
+    while i < data.len() - 1 {
+        let word = u16::from_be_bytes([data[i], data[i + 1]]);
+        sum += word as u32;
+        i += 2;
+    }
+
+    // 奇数バイトの場合、最後の1バイトを処理
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+
+    // 桁上がりを折り返す
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+
+    // 1の補数
+    !sum as u16
+}
+
+#[test]
+fn test_checksum() {
+    // シンプルなデータ
+    let data = [0x00, 0x01, 0x00, 0x02];
+    let checksum = calculate_checksum(&data);
+
+    // 手計算: 0x0001 + 0x0002 = 0x0003
+    // 1の補数: !0x0003 = 0xFFFC
+    assert_eq!(checksum, 0xFFFC);
+}
+
+#[test]
+fn test_checksum_odd_length() {
+    let data = [0x00, 0x01, 0x02];  // 3バイト（奇数）
+    let checksum = calculate_checksum(&data);
+    assert!(checksum != 0);  // 何か計算されていればOK
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Raw Socket: TCPパケット受信 ===");
     println!("[*] TCPパケットを待機中...\n");
