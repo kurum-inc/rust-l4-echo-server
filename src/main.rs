@@ -2,6 +2,14 @@ use libc::{c_int, c_void, AF_INET, IPPROTO_TCP, SOCK_RAW};
 
 const BUFFER_SIZE: usize = 65535;
 
+// TCPフラグ定数
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_PSH: u8 = 0x08;
+const TCP_ACK: u8 = 0x10;
+const TCP_URG: u8 = 0x20;
+
 struct IpHeader {
     version: u8,      // バージョン (4)
     ihl: u8,          // ヘッダー長 (5 = 20バイト)
@@ -50,13 +58,13 @@ fn test_parse_ip_header() {
     assert_eq!(ip.dst_ip, [172, 17, 0, 2]);      // ✓
 }
 
- struct TcpHeader {
-      src_port: u16,
-      dst_port: u16,
-      seq_num: u32,
-      ack_num: u32,
-      flags: u8,
-  }
+struct TcpHeader {
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    flags: u8,
+}
 
 impl TcpHeader {
     fn parse(data: &[u8]) -> Option<Self> {
@@ -88,13 +96,20 @@ impl TcpHeader {
         })
     }
 
-    // フラグ判定
     fn is_syn(&self) -> bool {
-        self.flags & 0x02 != 0
+        self.flags & TCP_SYN != 0
+    }
+
+    fn is_only_syn(&self) -> bool {
+        self.flags == TCP_SYN
     }
 
     fn is_ack(&self) -> bool {
-        self.flags & 0x10 != 0
+        self.flags & TCP_ACK != 0
+    }
+
+    fn is_syn_ack(&self) -> bool {
+        (self.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
     }
 }
 
@@ -117,6 +132,41 @@ fn test_parse_tcp_header() {
     assert_eq!(tcp.src_port, 443);
     assert_eq!(tcp.dst_port, 44944);
     assert_eq!(tcp.is_syn(), false);
+    assert_eq!(tcp.is_ack(), true);
+}
+
+#[test]
+fn test_syn_detection() {
+    // SYNパケット
+    let syn_packet = [
+        0x00, 0x50,  // 送信元ポート: 80
+        0x22, 0xb8,  // 宛先ポート: 8888
+        0x00, 0x00, 0x00, 0x00,  // Seq
+        0x00, 0x00, 0x00, 0x00,  // ACK
+        0x50, 0x02,  // Flags: SYN
+        0xff, 0xff,  // Window
+        0x00, 0x00,  // Checksum
+        0x00, 0x00,  // Urgent
+    ];
+
+    let tcp = TcpHeader::parse(&syn_packet).unwrap();
+    assert_eq!(tcp.is_syn(), true);
+    assert_eq!(tcp.is_ack(), false);
+}
+
+#[test]
+fn test_syn_ack_detection() {
+    // SYN-ACKパケット
+    let syn_ack_packet = [
+        0x00, 0x50, 0x22, 0xb8,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01,
+        0x50, 0x12,  // Flags: SYN + ACK
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    let tcp = TcpHeader::parse(&syn_ack_packet).unwrap();
+    assert_eq!(tcp.is_syn(), true);
     assert_eq!(tcp.is_ack(), true);
 }
 
