@@ -17,6 +17,7 @@ docker run --rm -it --privileged \
 ```
 apt-get update && apt-get install -y netcat-openbsd
 
+rustup component add rustfmt
 ```
 
 ```
