@@ -50,6 +50,76 @@ fn test_parse_ip_header() {
     assert_eq!(ip.dst_ip, [172, 17, 0, 2]);      // ✓
 }
 
+ struct TcpHeader {
+      src_port: u16,
+      dst_port: u16,
+      seq_num: u32,
+      ack_num: u32,
+      flags: u8,
+  }
+
+impl TcpHeader {
+    fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < 20 {
+            return None;
+        }
+
+        // バイト0-1: 送信元ポート（ビッグエンディアン）
+        let src_port = u16::from_be_bytes([data[0], data[1]]);
+
+        // バイト2-3: 宛先ポート
+        let dst_port = u16::from_be_bytes([data[2], data[3]]);
+
+        // バイト4-7: シーケンス番号
+        let seq_num = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+
+        // バイト8-11: ACK番号
+        let ack_num = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+
+        // バイト13: フラグ
+        let flags = data[13];
+
+        Some(TcpHeader {
+            src_port,
+            dst_port,
+            seq_num,
+            ack_num,
+            flags,
+        })
+    }
+
+    // フラグ判定
+    fn is_syn(&self) -> bool {
+        self.flags & 0x02 != 0
+    }
+
+    fn is_ack(&self) -> bool {
+        self.flags & 0x10 != 0
+    }
+}
+
+#[test]
+fn test_parse_tcp_header() {
+    // 実際のTCPヘッダー
+    let tcp_data = [
+        0x01, 0xbb,  // 送信元ポート: 443
+        0xaf, 0x90,  // 宛先ポート: 44944
+        0x82, 0x96, 0x5f, 0xb0,  // Sequence
+        0x0e, 0xc1, 0x72, 0x8a,  // ACK
+        0x80, 0x18,  // Data Offset + Flags (PSH+ACK)
+        0x10, 0x00,  // Window
+        0x55, 0x98,  // Checksum
+        0x00, 0x00,  // Urgent
+    ];
+
+    let tcp = TcpHeader::parse(&tcp_data).unwrap();
+
+    assert_eq!(tcp.src_port, 443);
+    assert_eq!(tcp.dst_port, 44944);
+    assert_eq!(tcp.is_syn(), false);
+    assert_eq!(tcp.is_ack(), true);
+}
+
 // Raw Socketを作成する関数
 unsafe fn create_raw_socket() -> Result<c_int, String> {
     unsafe {
