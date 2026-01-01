@@ -3,6 +3,32 @@ use std::mem;
 
 const BUFFER_SIZE: usize = 65535;
 
+struct Connection {
+    state: ConnectionState,
+    client_ip: [u8; 4],
+    client_port: u16,
+    server_seq: u32, // サーバーのシーケンス番号
+    client_seq: u32, // クライアントのシーケンス番号
+}
+
+enum ConnectionState {
+    Listen,
+    SynReceived,
+    Established,
+}
+
+impl Connection {
+    fn new() -> Self {
+        Self {
+            state: ConnectionState::Listen,
+            client_ip: [0, 0, 0, 0],
+            client_port: 0,
+            server_seq: 1000,
+            client_seq: 0,
+        }
+    }
+}
+
 // TCPフラグ定数
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
@@ -417,15 +443,137 @@ unsafe fn send_packet(sock: c_int, packet: &[u8], dst_ip: [u8; 4]) -> Result<(),
     Ok(())
 }
 
+fn build_data_packet(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    data: &[u8],
+) -> Vec<u8> {
+    let total_len = 20 + 20 + data.len(); // IP + TCP + data
+    let mut packet = Vec::new();
+
+    // IPヘッダー
+    let ip_start = packet.len();
+    packet.push(0x45);
+    packet.push(0x00);
+    packet.extend_from_slice(&(total_len as u16).to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.push(64);
+    packet.push(6);
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&src_ip);
+    packet.extend_from_slice(&dst_ip);
+
+    let ip_checksum = calculate_checksum(&packet[ip_start..]);
+    packet[ip_start + 10..ip_start + 12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+    // TCPヘッダー
+    let tcp_start = packet.len();
+    packet.extend_from_slice(&src_port.to_be_bytes());
+    packet.extend_from_slice(&dst_port.to_be_bytes());
+    packet.extend_from_slice(&seq_num.to_be_bytes());
+    packet.extend_from_slice(&ack_num.to_be_bytes());
+    packet.push(0x50);
+    packet.push(0x18); // PSH + ACK
+    packet.extend_from_slice(&65535u16.to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+
+    // データを追加
+    packet.extend_from_slice(data);
+
+    // TCPチェックサム計算（データ含む）
+    let tcp_len = packet.len() - tcp_start;
+    let tcp_checksum = calculate_tcp_checksum_with_data(
+        &src_ip,
+        &dst_ip,
+        &packet[tcp_start..tcp_start + 20],
+        data,
+    );
+    packet[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_checksum.to_be_bytes());
+
+    packet
+}
+
+// TCPチェックサム計算（データ付き）
+fn calculate_tcp_checksum_with_data(
+    src_ip: &[u8; 4],
+    dst_ip: &[u8; 4],
+    tcp_header: &[u8],
+    data: &[u8],
+) -> u16 {
+    let tcp_len = (tcp_header.len() + data.len()) as u16;
+
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(src_ip);
+    pseudo.extend_from_slice(dst_ip);
+    pseudo.push(0);
+    pseudo.push(6);
+    pseudo.extend_from_slice(&tcp_len.to_be_bytes());
+    pseudo.extend_from_slice(tcp_header);
+    pseudo.extend_from_slice(data);
+
+    calculate_checksum(&pseudo)
+}
+
+fn build_fin_ack_packet(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+) -> Vec<u8> {
+    let mut packet = Vec::new();
+
+    // IPヘッダー
+    let ip_start = packet.len();
+    packet.push(0x45);
+    packet.push(0x00);
+    packet.extend_from_slice(&40u16.to_be_bytes()); // Total Length = 40
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.push(64);
+    packet.push(6);
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&src_ip);
+    packet.extend_from_slice(&dst_ip);
+
+    let ip_checksum = calculate_checksum(&packet[ip_start..]);
+    packet[ip_start + 10..ip_start + 12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+    // TCPヘッダー
+    let tcp_start = packet.len();
+    packet.extend_from_slice(&src_port.to_be_bytes());
+    packet.extend_from_slice(&dst_port.to_be_bytes());
+    packet.extend_from_slice(&seq_num.to_be_bytes());
+    packet.extend_from_slice(&ack_num.to_be_bytes());
+    packet.push(0x50);
+    packet.push(0x11); // Flags: FIN + ACK
+    packet.extend_from_slice(&65535u16.to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+
+    let tcp_checksum = calculate_tcp_checksum(&src_ip, &dst_ip, &packet[tcp_start..]);
+    packet[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_checksum.to_be_bytes());
+
+    packet
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("=== TCP 3-Way Handshake Server ===");
+    println!("=== TCP Command Server ===");
     println!("[*] Listening on port 8888\n");
 
-    let my_seq_num: u32 = 1000;
+    let mut conn = Connection::new();
+    let my_server_ip = [172, 17, 0, 2];
 
     unsafe {
-        let recv_sock = create_raw_socket()?; // 受信用
-        let send_sock = create_send_socket()?; // 送信用（loにバインド）
+        let recv_sock = create_raw_socket()?;
+        let send_sock = create_send_socket()?;
         let mut buffer = vec![0u8; BUFFER_SIZE];
 
         loop {
@@ -455,6 +603,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
 
+            let tcp_header_len = 20; // 固定（オプションなし）
+            let data_offset = ip_header_len + tcp_header_len;
+            let data_len = recv_len as usize - data_offset;
+
             println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
             println!(
                 "  {}:{} -> {}:{}",
@@ -482,33 +634,112 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("]");
 
+            // SYNパケット
             if tcp_header.flags == 0x02 {
                 println!("  [1] SYN received!");
 
+                conn.client_ip = ip_header.src_ip;
+                conn.client_port = tcp_header.src_port;
+                conn.client_seq = tcp_header.seq_num + 1;
+                conn.state = ConnectionState::SynReceived;
+
                 let syn_ack = build_syn_ack_packet(
-                    ip_header.dst_ip,
+                    my_server_ip,
                     ip_header.src_ip,
-                    tcp_header.dst_port,
+                    8888,
                     tcp_header.src_port,
-                    my_seq_num,
-                    tcp_header.seq_num + 1,
+                    conn.server_seq,
+                    conn.client_seq,
                 );
 
-                print!("  Packet (hex): ");
-                for (i, byte) in syn_ack.iter().enumerate() {
-                    print!("{:02x} ", byte);
-                    if (i + 1) % 20 == 0 {
-                        println!();
-                        print!("                ");
-                    }
-                }
-                println!();
-
                 send_packet(send_sock, &syn_ack, ip_header.src_ip)?;
+                conn.server_seq += 1;
                 println!("  [2] SYN-ACK sent!");
-            } else if tcp_header.flags & 0x10 != 0 {
+            }
+            // PSH+ACKパケット（データあり）
+            else if tcp_header.flags & 0x08 != 0 && data_len > 0 {
+                println!("  [*] Data packet received ({} bytes)", data_len);
+
+                // データを取り出す
+                let data = &buffer[data_offset..recv_len as usize];
+                let command = String::from_utf8_lossy(data).trim().to_string();
+
+                println!("  [*] Command: {:?}", command);
+
+                // コマンドに応じて返信
+                let response = match command.as_str() {
+                    "toppage" => "hello world\n",
+                    "about" => "This is TCP server\n",
+                    "help" => "Available commands: toppage, about, help\n",
+                    _ => "Unknown command\n",
+                };
+
+                println!("  [*] Sending response: {:?}", response.trim());
+
+                // ACK番号を更新（受信したデータ長分）
+                conn.client_seq = tcp_header.seq_num + data_len as u32;
+
+                // データパケットを送信
+                let data_packet = build_data_packet(
+                    my_server_ip,
+                    conn.client_ip,
+                    8888,
+                    conn.client_port,
+                    conn.server_seq,
+                    conn.client_seq,
+                    response.as_bytes(),
+                );
+
+                send_packet(send_sock, &data_packet, conn.client_ip)?;
+                conn.server_seq += response.len() as u32;
+                println!("  [->] Response sent!");
+
+                // レスポンス送信後、即座にFIN-ACKを送って接続を閉じる
+                let fin_ack = build_fin_ack_packet(
+                    my_server_ip,
+                    conn.client_ip,
+                    8888,
+                    conn.client_port,
+                    conn.server_seq,
+                    conn.client_seq,
+                );
+
+                send_packet(send_sock, &fin_ack, conn.client_ip)?;
+                println!("  [->] FIN-ACK sent - Closing connection");
+
+                // 接続をリセット
+                conn = Connection::new();
+            }
+            // FIN+ACKパケット（切断要求）
+            else if tcp_header.flags & TCP_FIN != 0 {
+                println!("  [*] FIN received - Client closing connection");
+
+                // FINに対してACK番号を更新（FINは1バイト消費）
+                conn.client_seq = tcp_header.seq_num + 1;
+
+                // FIN+ACKを返送
+                let fin_ack = build_fin_ack_packet(
+                    my_server_ip,
+                    conn.client_ip,
+                    8888,
+                    conn.client_port,
+                    conn.server_seq,
+                    conn.client_seq,
+                );
+
+                send_packet(send_sock, &fin_ack, conn.client_ip)?;
+                conn.server_seq += 1;
+                println!("  [->] FIN-ACK sent!");
+                println!("  ✅ Connection closed gracefully");
+
+                // 接続をリセット
+                conn = Connection::new();
+            }
+            // ACKパケット（ハンドシェイク完了）
+            else if tcp_header.flags == 0x10 && data_len == 0 {
                 println!("  [3] ACK received!");
-                println!("  ✅ 3-Way Handshake Complete!");
+                conn.state = ConnectionState::Established;
+                println!("  ✅ Connection Established!");
             }
 
             println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
