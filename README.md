@@ -15,9 +15,13 @@ docker run --rm -it --privileged \
 必要ライブラリのインストール
 
 ```
-apt-get update && apt-get install -y netcat-openbsd
+apt-get update && apt-get install -y netcat-openbsd tcpdump
 
 rustup component add rustfmt
+
+apt-get install -y iptables
+
+iptables -A OUTPUT -p tcp --tcp-flags RST RST --sport 8888 -j DROP
 ```
 
 ```
@@ -39,6 +43,18 @@ docker exec -it xxxxxx bash
 nc 127.0.0.1 8888
 ```
 
+## Debug
+
+tcpdump -i eth0 -nn port 8888
+
+tcpdump -i lo -nn port 8888
+
+hostname -I
+> 172.17.0.2 
+
+nc 172.17.0.2 8888
+
+
 ## テスト実行
 
 ```
@@ -50,19 +66,25 @@ cargo test
 TCP 3-way ハンドシェイクを自分で実装する
 
 ```
-クライアント              あなたのプログラム
-    (nc)                  (Raw Socket)
-    |                          |
-    |  ① SYN                   |
-    |------------------------->|  受信して解析
-    |                          |
-    |  ② SYN-ACK               |
-    |<-------------------------|  自分で作って送信
-    |                          |
-    |  ③ ACK                   |
-    |------------------------->|  受信して確認
-    |                          |
-    完了！                     完了！
+  クライアント              Linuxカーネル           あなたのプログラム
+     (nc)                 (TCPスタック)            (Raw Socket)
+      |                        |                         |
+      |  ① SYN                 |                         |
+      |-----lo---------------->|------------------------>| 受信
+      |                        |                         |
+      |                        | ② RST送信しようとする   |
+      |  ② RST (blocked!)      |                         |
+      |<----X------------------|                         |
+      |    iptablesで破棄       |                         |
+      |                        |                         | ③ SYN-ACK作成
+      |  ③ SYN-ACK             |                         |
+      |<----lo---------------------------------lo---------|送信
+      |                        |                         | (送信用ソケットを
+      |                        |                         |  loにバインド)
+      |  ④ ACK                 |                         |
+      |-----lo---------------->|------------------------>| 受信
+      |                        |                         |
+      ✅ 完了！                 無視                      ✅ 完了！
 ```
 
 ## IPヘッダーの構造（全体図）

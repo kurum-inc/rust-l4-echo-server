@@ -1,4 +1,5 @@
-use libc::{c_int, c_void, AF_INET, IPPROTO_TCP, SOCK_RAW};
+use libc::{c_int, c_void, sockaddr, sockaddr_in, AF_INET, IPPROTO_TCP, SOCK_RAW};
+use std::mem;
 
 const BUFFER_SIZE: usize = 65535;
 
@@ -37,6 +38,21 @@ impl IpHeader {
             // バイト16-19が宛先IP
             dst_ip: [data[16], data[17], data[18], data[19]],
         })
+    }
+
+    // IPアドレスを文字列に変換
+    fn src_ip_string(&self) -> String {
+        format!(
+            "{}.{}.{}.{}",
+            self.src_ip[0], self.src_ip[1], self.src_ip[2], self.src_ip[3]
+        )
+    }
+
+    fn dst_ip_string(&self) -> String {
+        format!(
+            "{}.{}.{}.{}",
+            self.dst_ip[0], self.dst_ip[1], self.dst_ip[2], self.dst_ip[3]
+        )
     }
 }
 
@@ -168,17 +184,78 @@ fn test_syn_ack_detection() {
 
 // Raw Socketを作成する関数
 unsafe fn create_raw_socket() -> Result<c_int, String> {
-    unsafe {
-        let sock = libc::socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    let sock = libc::socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
 
-        if sock < 0 {
-            return Err("Failed to create socket. Run with sudo!".to_string());
-        }
-
-        println!("[+] Raw socket created!");
-        println!("    File Descriptor: {}", sock);
-        Ok(sock)
+    if sock < 0 {
+        return Err("Failed to create socket. Run with sudo!".to_string());
     }
+
+    // IP_HDRINCLを設定
+    let one: c_int = 1;
+    libc::setsockopt(
+        sock,
+        libc::IPPROTO_IP,
+        libc::IP_HDRINCL,
+        &one as *const _ as *const c_void,
+        mem::size_of::<c_int>() as u32,
+    );
+
+    // ★★★ loインターフェースにバインド ★★★
+    /*
+    let interface_name = b"lo\0";
+    let ret = libc::setsockopt(
+        sock,
+        libc::SOL_SOCKET,
+        libc::SO_BINDTODEVICE,
+        interface_name.as_ptr() as *const c_void,
+        interface_name.len() as u32,
+    );
+
+    if ret < 0 {
+        println!("[!] Warning: Failed to bind to lo interface");
+    } else {
+        println!("[+] Bound to lo interface");
+    }
+        */
+
+    println!("[+] Raw socket created!");
+    println!("    File Descriptor: {}", sock);
+    Ok(sock)
+}
+
+unsafe fn create_send_socket() -> Result<c_int, String> {
+    let sock = libc::socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+
+    if sock < 0 {
+        return Err("Failed to create send socket".to_string());
+    }
+
+    let one: c_int = 1;
+    libc::setsockopt(
+        sock,
+        libc::IPPROTO_IP,
+        libc::IP_HDRINCL,
+        &one as *const _ as *const c_void,
+        mem::size_of::<c_int>() as u32,
+    );
+
+    // loインターフェースにバインド（送信用）
+    let interface_name = b"lo\0";
+    let ret = libc::setsockopt(
+        sock,
+        libc::SOL_SOCKET,
+        libc::SO_BINDTODEVICE,
+        interface_name.as_ptr() as *const c_void,
+        interface_name.len() as u32,
+    );
+
+    if ret < 0 {
+        println!("[!] Warning: Failed to bind send socket to lo");
+    } else {
+        println!("[+] Send socket bound to lo");
+    }
+
+    Ok(sock)
 }
 
 fn calculate_checksum(data: &[u8]) -> u16 {
@@ -313,42 +390,128 @@ fn test_build_syn_ack() {
     assert_eq!(packet[33], 0x12); // Flags: SYN + ACK
 }
 
+unsafe fn send_packet(sock: c_int, packet: &[u8], dst_ip: [u8; 4]) -> Result<(), String> {
+    // sockaddr_in構造体を作成
+    let mut addr: sockaddr_in = mem::zeroed();
+    addr.sin_family = AF_INET as u16;
+
+    // IPアドレスをネットワークバイトオーダーに変換
+    let ip_u32 = u32::from_be_bytes(dst_ip);
+    addr.sin_addr.s_addr = ip_u32;
+
+    // パケット送信
+    let sent = libc::sendto(
+        sock,
+        packet.as_ptr() as *const c_void,
+        packet.len(),
+        0,
+        &addr as *const _ as *const sockaddr,
+        mem::size_of::<sockaddr_in>() as u32,
+    );
+
+    if sent < 0 {
+        return Err("Failed to send packet".to_string());
+    }
+
+    println!("[->] Sent {} bytes", sent);
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("=== Raw Socket: TCPパケット受信 ===");
-    println!("[*] TCPパケットを待機中...\n");
+    println!("=== TCP 3-Way Handshake Server ===");
+    println!("[*] Listening on port 8888\n");
+
+    let my_seq_num: u32 = 1000;
 
     unsafe {
-        // ① Raw Socketを作成
-        let sock = create_raw_socket()?;
-
-        // ② 受信バッファ（65535バイト）
+        let recv_sock = create_raw_socket()?; // 受信用
+        let send_sock = create_send_socket()?; // 送信用（loにバインド）
         let mut buffer = vec![0u8; BUFFER_SIZE];
-        let mut packet_count = 0;
 
         loop {
-            // ③ パケットを受信（ブロッキング）
-            let recv_len = libc::recv(sock, buffer.as_mut_ptr() as *mut c_void, BUFFER_SIZE, 0);
+            let recv_len = libc::recv(
+                recv_sock,
+                buffer.as_mut_ptr() as *mut c_void,
+                BUFFER_SIZE,
+                0,
+            );
 
-            if recv_len < 0 {
-                eprintln!("[!] Error receiving packet");
+            if recv_len < 40 {
                 continue;
             }
 
-            packet_count += 1;
+            let ip_header = match IpHeader::parse(&buffer[..recv_len as usize]) {
+                Some(ip) => ip,
+                None => continue,
+            };
 
-            println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-            println!("[Packet #{}] {} bytes received", packet_count, recv_len);
-            println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+            let ip_header_len = (ip_header.ihl * 4) as usize;
+            let tcp_header = match TcpHeader::parse(&buffer[ip_header_len..recv_len as usize]) {
+                Some(tcp) => tcp,
+                None => continue,
+            };
 
-            // ④ 最初の40バイトを表示（IPヘッダー20 + TCPヘッダー20）
-            print!("Raw bytes: ");
-            for i in 0..40.min(recv_len as usize) {
-                print!("{:02x} ", buffer[i]);
-                if (i + 1) % 4 == 0 {
-                    print!(" "); // 4バイトごとにスペース
-                }
+            if tcp_header.dst_port != 8888 {
+                continue;
             }
-            println!("\n");
+
+            println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+            println!(
+                "  {}:{} -> {}:{}",
+                ip_header.src_ip_string(),
+                tcp_header.src_port,
+                ip_header.dst_ip_string(),
+                tcp_header.dst_port
+            );
+
+            print!("  Flags: 0x{:02x} [", tcp_header.flags);
+            if tcp_header.flags & 0x01 != 0 {
+                print!("FIN ");
+            }
+            if tcp_header.flags & 0x02 != 0 {
+                print!("SYN ");
+            }
+            if tcp_header.flags & 0x04 != 0 {
+                print!("RST ");
+            }
+            if tcp_header.flags & 0x08 != 0 {
+                print!("PSH ");
+            }
+            if tcp_header.flags & 0x10 != 0 {
+                print!("ACK ");
+            }
+            println!("]");
+
+            if tcp_header.flags == 0x02 {
+                println!("  [1] SYN received!");
+
+                let syn_ack = build_syn_ack_packet(
+                    ip_header.dst_ip,
+                    ip_header.src_ip,
+                    tcp_header.dst_port,
+                    tcp_header.src_port,
+                    my_seq_num,
+                    tcp_header.seq_num + 1,
+                );
+
+                print!("  Packet (hex): ");
+                for (i, byte) in syn_ack.iter().enumerate() {
+                    print!("{:02x} ", byte);
+                    if (i + 1) % 20 == 0 {
+                        println!();
+                        print!("                ");
+                    }
+                }
+                println!();
+
+                send_packet(send_sock, &syn_ack, ip_header.src_ip)?;
+                println!("  [2] SYN-ACK sent!");
+            } else if tcp_header.flags & 0x10 != 0 {
+                println!("  [3] ACK received!");
+                println!("  ✅ 3-Way Handshake Complete!");
+            }
+
+            println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
         }
     }
 }
