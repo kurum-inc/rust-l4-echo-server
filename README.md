@@ -1,8 +1,13 @@
-## rust で 3 ウェイハンドシェイクの
+# L4 Echo Server
+
+Rust で書いた レイヤー4（TCP）で動作するエコーサーバーです。
 
 ## 実行方法
 
-macOS のループバックは制限が多いので Linux 環境上で動作させる
+macOS のループバック環境には制限が多いため、
+Linux 環境（Docker コンテナ）上での実行を前提としています。
+
+### 1. Rust 実行環境（Docker）を起動
 
 ```
 docker run --rm -it --privileged \
@@ -12,47 +17,64 @@ docker run --rm -it --privileged \
     bash
 ```
 
-必要ライブラリのインストール
+### 2. 検証用ツールをインストール
+
+パケットキャプチャや疎通確認に使用します。
 
 ```
 apt-get update && apt-get install -y netcat-openbsd tcpdump
+```
 
+### 3. Rust フォーマッターを追加（任意）
+
+```
 rustup component add rustfmt
+```
 
+### 4. カーネルによる RST 自動返却を無効化
+
+TCP セッションの挙動確認のため、
+送信元ポート 8888 の RST パケットを破棄します。
+
+```
 apt-get install -y iptables
 
 iptables -A OUTPUT -p tcp --tcp-flags RST RST --sport 8888 -j DROP
 ```
 
+### 5. サーバー起動
+
 ```
 cargo run
-
 ```
 
-ターミナルを別に立ち上げて以下を実行
+### 6. 別ターミナルから接続・検証
+
+起動中のコンテナを確認し、別セッションで接続します。
 
 ```
 docker ps | grep rust
-```
 
-```
 docker exec -it xxxxxx bash
 ```
 
-```
-nc 127.0.0.1 8888
-```
+ここから nc や tcpdump を使って挙動確認が可能です。
 
 ## Debug
 
+```
 tcpdump -i lo -nn port 8888 -w /app/handshake.pcap
+```
 
+```
 hostname -I
 > 172.17.0.2 
+```
 
-nc 172.17.0.2 8888
-
+```
 echo "toppage" | nc 172.17.0.2 8888
+hello world
+```
 
 ## テスト実行
 
@@ -84,7 +106,7 @@ TCP 3-way ハンドシェイクを自分で実装する
 |                        |                         |  loにバインド)
 |  ③ ACK                 |                         |
 |-----lo---------------->|------------------------>| 受信
-|                        |                         | ✅ Established
+|                        |                         | Established
 |                        |                         |
 |═══════════════════ ② データ交換 ═══════════════════════════|
 |                        |                         |
@@ -115,7 +137,7 @@ TCP 3-way ハンドシェイクを自分で実装する
 |-----lo---------------->|------------------------>| 受信
 |                        |                         | (無視してもOK)
 |                        |                         |
-✅ nc終了！              無視                      ✅ 次の接続待機
+nc終了！              無視                      次の接続待機
 ```
 
 ## IPヘッダーの構造（全体図）
@@ -154,7 +176,7 @@ TCP 3-way ハンドシェイクを自分で実装する
 
 ## TCP ヘッダーの構造
 
-実際の TCP ヘッダーはこんな感じ
+実際の TCP ヘッダー
 
 ```
 0                   1                   2                   3
